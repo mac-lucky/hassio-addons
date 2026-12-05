@@ -8,6 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Nothing yet.
 
+## [0.1.17] - 2026-12-05
+
+### Changed
+
+- chore(deps): update all non-major dependencies (#67)
+
+### Security
+
+- Rebuilt on the base image's current packages, picking up the fixes published
+  after 0.1.16 was built.
+
 ## [0.1.16] - 2026-11-24
 
 Rebuild only, no functional change.
