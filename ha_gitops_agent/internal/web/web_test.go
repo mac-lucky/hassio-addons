@@ -663,15 +663,7 @@ func TestAFailedApplyOrRollbackRecordsItsError(t *testing.T) {
 			doRequest(t, handler, http.MethodPost, route, nil)
 			agent.awaitFinish(t)
 
-			var got opView
-			deadline := time.Now().Add(2 * time.Second)
-			for {
-				got = operationView(t, handler)
-				if !got.Running || time.Now().After(deadline) {
-					break
-				}
-				time.Sleep(5 * time.Millisecond)
-			}
+			got := awaitOperationDone(t, handler)
 			if !strings.Contains(got.Error, "check_config: invalid config") {
 				t.Errorf("operation.error = %q, want the failure", got.Error)
 			}
@@ -4272,9 +4264,9 @@ func TestPostImportHandsBackAnOperationIdAPollerCanWaitOn(t *testing.T) {
 	release()
 	agent.awaitFinish(t)
 
-	done := operationView(t, handler)
-	if done.Running {
-		t.Error("operation.running = true after the import finished")
+	done := awaitOperationDone(t, handler)
+	if done.Name != "import" {
+		t.Errorf("operation.name = %q, want %q", done.Name, "import")
 	}
 	if done.Error != "" {
 		t.Errorf("operation.error = %q, want empty", done.Error)
@@ -4294,10 +4286,7 @@ func TestAFailedOperationRecordsItsError(t *testing.T) {
 	doRequest(t, handler, http.MethodPost, "/import", nil)
 	agent.awaitFinish(t)
 
-	got := operationView(t, handler)
-	if got.Running {
-		t.Error("operation.running = true after the operation returned")
-	}
+	got := awaitOperationDone(t, handler)
 	if !strings.Contains(got.Error, "nothing importable") {
 		t.Errorf("operation.error = %q, want the agent's error", got.Error)
 	}
@@ -4336,6 +4325,33 @@ func operationView(t *testing.T, handler http.Handler) opView {
 		t.Fatalf("invalid JSON: %v", err)
 	}
 	return body.Operation
+}
+
+// operationDoneBudget bounds awaitOperationDone, matching await's 5s.
+const operationDoneBudget = 5 * time.Second
+
+// awaitOperationDone polls /status.json until the operation a route started
+// is no longer running, and returns that view. awaitFinish is not enough on
+// its own: the fake reports finishing from inside the operation, and
+// opRoute's goroutine records the result only after the operation returns,
+// so a read straight after awaitFinish can still see running = true.
+func awaitOperationDone(t *testing.T, handler http.Handler) opView {
+	t.Helper()
+	deadline := time.Now().Add(operationDoneBudget)
+	for {
+		got := operationView(t, handler)
+		if got.ID == 0 {
+			t.Fatal("operation.id = 0: no route started an operation to wait for")
+		}
+		if !got.Running {
+			return got
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("operation %d (%q) still running %s after it was awaited: the finish was never recorded",
+				got.ID, got.Name, operationDoneBudget)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func TestUnseededBannerNamesTheBranchAndTheImportButton(t *testing.T) {
