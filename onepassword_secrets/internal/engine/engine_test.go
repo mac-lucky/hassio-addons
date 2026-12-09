@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,11 +18,13 @@ import (
 	"go.yaml.in/yaml/v4"
 
 	"github.com/mac-lucky/hassio-addons/onepassword_secrets/internal/connectd"
+	"github.com/mac-lucky/hassio-addons/onepassword_secrets/internal/discover"
 	"github.com/mac-lucky/hassio-addons/onepassword_secrets/internal/ha"
 	"github.com/mac-lucky/hassio-addons/onepassword_secrets/internal/opconnect"
 	"github.com/mac-lucky/hassio-addons/onepassword_secrets/internal/options"
 	"github.com/mac-lucky/hassio-addons/onepassword_secrets/internal/render"
 	"github.com/mac-lucky/hassio-addons/onepassword_secrets/internal/secret"
+	"github.com/mac-lucky/hassio-addons/onepassword_secrets/internal/state"
 )
 
 // Sentinel values: they may appear in the rendered secrets files and
@@ -131,6 +134,9 @@ type fakeHA struct {
 	onWaitHealthy func()
 	// optionsErr is AddonOptions' error per slug.
 	optionsErr map[string]error
+	// stateErr is what SetState returns: Core does not take the pushed
+	// sensor while it is down.
+	stateErr error
 }
 
 func newFakeHA() *fakeHA {
@@ -234,7 +240,9 @@ func (h *fakeHA) FireEvent(_ context.Context, eventType string, data map[string]
 
 func (h *fakeHA) SetState(_ context.Context, entityID, st string, attrs map[string]any) error {
 	h.rec("state "+entityID+"="+st, attrs)
-	return nil
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.stateErr
 }
 
 func (h *fakeHA) HasState(_ context.Context, entityID string) (bool, error) {
@@ -859,6 +867,757 @@ func TestOlderCoreDownHoldIsLifted(t *testing.T) {
 			t.Errorf("%q: held %q, want lifted %v", reason, e2.st.HeldBack, lifted)
 		}
 	}
+}
+
+// staleOnDisk is CoreStale as state.json holds it.
+func (h *harness) staleOnDisk() map[string][]string {
+	h.t.Helper()
+	st, err := state.Load(h.engine.cfg.StatePath)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return st.CoreStale
+}
+
+// plannedCycle runs SyncOnce's steps up to the plan, for a test that stops
+// the engine between two of the steps after it.
+func (h *harness) plannedCycle() *cycle {
+	h.t.Helper()
+	ctx := context.Background()
+	e := h.engine
+	vaults, err := e.connect.Vaults(ctx)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	c := &cycle{}
+	fetched, err := e.fetch(ctx, vaults, c)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	c.catalog = discover.Build(fetched, nil)
+	if err := e.rescan(); err != nil {
+		h.t.Fatal(err)
+	}
+	c.addonRefs = e.addonRefsCached(ctx)
+	e.plan(c)
+	return c
+}
+
+// waitSeenDown writes value for notify_key while Core does not answer its
+// check, and its API root does not answer either: the change waits, marked
+// CoreSeenDown.
+func (h *harness) waitSeenDown(version int, value string) {
+	h.t.Helper()
+	h.ha.checkErr = errors.New("check_config did not answer")
+	h.ha.up = false
+	h.connect.set("i5", "homeassistant notify", version, map[string]string{"notify_key": value})
+	h.sync()
+	if p := h.engine.st.Pending; p == nil || !p.CoreSeenDown {
+		h.t.Fatalf("change not waiting with Core seen down: %+v", p)
+	}
+}
+
+// A newer value that puts the original back while a change waits for a
+// Core seen down: nothing is left to write, so no change takes the mark
+// over. It is kept in state.json and acted on once Core answers, once: a
+// restart, or with notify a restart asked for.
+func TestCoreDownRevertedChangeRestartsCoreOnce(t *testing.T) {
+	for _, mode := range []string{"auto", "notify"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newHarness(t, func(o *options.Options) { o.CoreRestart = mode })
+			h.sync()
+			value := "SENTINEL-notify-reverted-" + mode
+			sentinels = append(sentinels, value)
+			h.waitSeenDown(2, value)
+
+			h.connect.set("i5", "homeassistant notify", 3, map[string]string{"notify_key": sNotif})
+			h.ha.reset()
+			h.sync()
+			if got := h.read("secrets.yaml")["notify_key"]; got != sNotif || h.engine.st.Pending != nil {
+				t.Fatalf("not rolled back to the original: %v, pending %+v", got, h.engine.st.Pending)
+			}
+			if !slices.Contains(h.staleOnDisk()["secrets.yaml"], "notify_key") {
+				t.Fatalf("mark not saved: %s", readOr(h.engine.cfg.StatePath))
+			}
+
+			// Still down: nothing happens yet.
+			h.ha.up = false
+			h.sync()
+			if calls := h.ha.callList(); strings.Contains(calls, "restart_core") || strings.Contains(calls, "notify "+notifyRestart) || len(h.staleOnDisk()) == 0 {
+				t.Fatalf("acted while Core was down, mark %v:\n%s", h.staleOnDisk(), calls)
+			}
+
+			h.ha.reset()
+			st := h.sync()
+			calls := h.ha.callList()
+			if mode == "auto" && (strings.Count(calls, "restart_core") != 1 || !strings.Contains(calls, "wait_healthy")) {
+				t.Fatalf("want one restart once Core answered:\n%s", calls)
+			}
+			if mode == "notify" && (strings.Contains(calls, "restart_core") || !strings.Contains(calls, "notify "+notifyRestart) || !slices.Contains(st.RestartPending, "notify")) {
+				t.Fatalf("no restart asked for: pending %v, calls:\n%s", st.RestartPending, calls)
+			}
+			if len(h.staleOnDisk()) != 0 {
+				t.Fatalf("mark kept after it was acted on: %v", h.staleOnDisk())
+			}
+
+			// Acted on once: the next cycle does nothing more.
+			h.ha.reset()
+			h.sync()
+			if calls := h.ha.callList(); strings.Contains(calls, "restart_core") || strings.Contains(calls, "notify "+notifyRestart) {
+				t.Fatalf("acted twice:\n%s", calls)
+			}
+			h.assertNoLeak()
+		})
+	}
+}
+
+// A newer value whose change is one held back earlier replaces a change
+// waiting for a Core seen down: write() stops at the hold, and the mark
+// stays until Core answers and is restarted.
+func TestCoreDownSupersededByAHeldChangeKeepsTheMark(t *testing.T) {
+	held, waiting := "SENTINEL-notify-held", "SENTINEL-notify-waiting"
+	sentinels = append(sentinels, held, waiting)
+	h := newHarness(t, nil)
+	h.sync()
+	h.ha.checkOK = false
+	h.connect.set("i5", "homeassistant notify", 2, map[string]string{"notify_key": held})
+	h.sync()
+	heldSig := h.engine.st.HeldBack
+	if heldSig == "" || h.engine.st.HeldForCore {
+		t.Fatalf("rejected change not held: %q %v", heldSig, h.engine.st.HeldForCore)
+	}
+	h.ha.checkOK = true
+	h.waitSeenDown(3, waiting)
+
+	h.connect.set("i5", "homeassistant notify", 4, map[string]string{"notify_key": held})
+	h.ha.reset()
+	st := h.sync()
+	if got := h.read("secrets.yaml")["notify_key"]; got != sNotif || h.engine.st.Pending != nil || h.engine.st.HeldBack != heldSig {
+		t.Fatalf("notify_key %v, pending %+v, held %q", got, h.engine.st.Pending, h.engine.st.HeldBack)
+	}
+	if !strings.Contains(fmt.Sprint(st.Problems), "Update held back") || !slices.Contains(h.staleOnDisk()["secrets.yaml"], "notify_key") {
+		t.Fatalf("held change did not keep the mark: %v, problems %+v", h.staleOnDisk(), st.Problems)
+	}
+
+	h.ha.checkErr = nil
+	h.ha.reset()
+	h.sync()
+	if n := strings.Count(h.ha.callList(), "restart_core"); n != 1 || len(h.staleOnDisk()) != 0 {
+		t.Fatalf("%d restarts, mark %v:\n%s", n, h.staleOnDisk(), h.ha.callList())
+	}
+	h.ha.reset()
+	h.sync()
+	if strings.Contains(h.ha.callList(), "restart_core") {
+		t.Fatalf("restarted again:\n%s", h.ha.callList())
+	}
+	h.assertNoLeak()
+}
+
+// A newer value whose signature differs from a hold for Core is written as
+// a new change that carries the mark: rejected, it restarts Core onto the
+// restored files.
+func TestNewerValueAfterAHoldForCoreCarriesTheMark(t *testing.T) {
+	value, newer := "SENTINEL-notify-held-core", "SENTINEL-notify-after-hold"
+	sentinels = append(sentinels, value, newer)
+	h := newHarness(t, nil)
+	h.sync()
+	h.ha.checkErr = errors.New("check_config returned HTTP 502")
+	h.connect.set("i5", "homeassistant notify", 2, map[string]string{"notify_key": value})
+	h.sync()
+	h.engine.st.Pending.WaitingSince = time.Now().Add(-coreDownTimeout - time.Minute)
+	h.ha.up = false
+	h.sync()
+	if !h.engine.st.HeldForCore || h.engine.st.Pending != nil || len(h.staleOnDisk()) == 0 {
+		t.Fatalf("not held for Core with the mark: held %v, pending %+v, mark %v", h.engine.st.HeldForCore, h.engine.st.Pending, h.staleOnDisk())
+	}
+
+	// Core's API answers again, its check still does not.
+	h.connect.set("i5", "homeassistant notify", 3, map[string]string{"notify_key": newer})
+	h.sync()
+	p := h.engine.st.Pending
+	if got := h.read("secrets.yaml")["notify_key"]; got != newer || p == nil || !p.CoreSeenDown {
+		t.Fatalf("newer change without the mark: %v, pending %+v", got, p)
+	}
+	if len(h.staleOnDisk()) != 0 {
+		t.Fatalf("mark not moved to the change in the same save: %v", h.staleOnDisk())
+	}
+
+	h.ha.checkErr, h.ha.checkOK = nil, false
+	h.ha.reset()
+	h.sync()
+	if got := h.read("secrets.yaml")["notify_key"]; got != sNotif || strings.Count(h.ha.callList(), "restart_core") != 1 {
+		t.Fatalf("not restarted once onto the restored files: %v, calls:\n%s", got, h.ha.callList())
+	}
+	h.assertNoLeak()
+}
+
+// The rollback of a superseded change saves the mark itself: a stop before
+// write() saves the newer change loses nothing, and the next start's change
+// carries it.
+func TestCoreDownMarkSurvivesAStopBeforeTheWrite(t *testing.T) {
+	a, b := "SENTINEL-notify-stop-a", "SENTINEL-notify-stop-b"
+	sentinels = append(sentinels, a, b)
+	h := newHarness(t, nil)
+	h.sync()
+	h.waitSeenDown(2, a)
+	h.connect.set("i5", "homeassistant notify", 3, map[string]string{"notify_key": b})
+	if err := h.engine.resumePending(context.Background(), h.plannedCycle()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The add-on stops here and starts again on the same /data.
+	e2, err := New(h.engine.cfg, h.connect, h.ha, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e2.st.Pending != nil || !slices.Contains(e2.st.CoreStale["secrets.yaml"], "notify_key") {
+		t.Fatalf("state after the rollback: pending %+v, mark %v", e2.st.Pending, e2.st.CoreStale)
+	}
+	h.engine = e2
+	h.ha.checkErr, h.ha.checkOK = nil, false
+	h.ha.reset()
+	h.sync()
+	if got := h.read("secrets.yaml")["notify_key"]; got != sNotif || strings.Count(h.ha.callList(), "restart_core") != 1 {
+		t.Fatalf("not restarted once onto the restored files: %v, calls:\n%s", got, h.ha.callList())
+	}
+	h.assertNoLeak()
+}
+
+// A newer value that changes only part of what the waiting change did: its
+// own refresh reaches template, not notify, so the mark stays after it and
+// Core is restarted once. A newer change whose own flow restarts Core is
+// TestCoreDownPartlySupersededChangeRestartsCoreOnce.
+func TestCoreDownPartlyRevertedChangeRestartsCore(t *testing.T) {
+	t0, t1, t2, a := "SENTINEL-tpl-0", "SENTINEL-tpl-1", "SENTINEL-tpl-2", "SENTINEL-notify-part"
+	sentinels = append(sentinels, t0, t1, t2, a)
+	h := newHarness(t, nil)
+	write(t, h.root, "templates.yaml", "- sensor:\n    - name: t\n      state: !secret xiaomi_fan_token\n    - name: u\n      state: !secret tpl_key\n")
+	h.connect.set("i7", "homeassistant tpl", 1, map[string]string{"tpl_key": t0})
+	h.sync()
+
+	h.ha.checkErr = errors.New("check_config did not answer")
+	h.ha.up = false
+	h.connect.set("i5", "homeassistant notify", 2, map[string]string{"notify_key": a})
+	h.connect.set("i7", "homeassistant tpl", 2, map[string]string{"tpl_key": t1})
+	h.sync()
+	if p := h.engine.st.Pending; p == nil || !p.CoreSeenDown {
+		t.Fatalf("change not waiting with Core seen down: %+v", p)
+	}
+
+	// notify_key goes back, tpl_key moves again.
+	h.connect.set("i5", "homeassistant notify", 3, map[string]string{"notify_key": sNotif})
+	h.connect.set("i7", "homeassistant tpl", 3, map[string]string{"tpl_key": t2})
+	h.sync()
+	if p := h.engine.st.Pending; p == nil || !p.CoreSeenDown || !slices.Contains(h.staleOnDisk()["secrets.yaml"], "notify_key") {
+		t.Fatalf("pending %+v, mark %v", p, h.staleOnDisk())
+	}
+
+	h.ha.checkErr = nil
+	h.ha.reset()
+	h.sync()
+	if calls := h.ha.callList(); !strings.Contains(calls, "service template.reload") || strings.Contains(calls, "restart_core") || h.engine.st.Pending != nil {
+		t.Fatalf("pending %+v, calls:\n%s", h.engine.st.Pending, calls)
+	}
+	h.ha.reset()
+	h.sync()
+	if n := strings.Count(h.ha.callList(), "restart_core"); n != 1 || len(h.staleOnDisk()) != 0 {
+		t.Fatalf("%d restarts, mark %v:\n%s", n, h.staleOnDisk(), h.ha.callList())
+	}
+	h.ha.reset()
+	h.sync()
+	if strings.Contains(h.ha.callList(), "restart_core") {
+		t.Fatalf("restarted again:\n%s", h.ha.callList())
+	}
+	h.assertNoLeak()
+}
+
+// A restart Core refuses for a change that waited for a Core seen down:
+// Core may run on the new values while the files hold the previous ones,
+// so it is restarted once it answers, and refused again, a restart is
+// asked for.
+func TestRefusedRestartAfterCoreSeenDownAsksForARestart(t *testing.T) {
+	h := newHarness(t, nil)
+	h.sync()
+	h.ha.checkErr = errors.New("check_config did not answer")
+	h.ha.up = false
+	h.connect.set("i1", "homeassistant fan", 2, map[string]string{"xiaomi_fan_token": sFan2})
+	h.sync()
+	if p := h.engine.st.Pending; p == nil || !p.CoreSeenDown {
+		t.Fatalf("change not waiting with Core seen down: %+v", p)
+	}
+	h.ha.checkErr = nil
+	h.ha.restartErr = &ha.StatusError{Path: "/core/api/services/homeassistant/restart", Code: 500, Detail: "SENTINEL-refused-detail"}
+	sentinels = append(sentinels, "SENTINEL-refused-detail")
+	h.sync()
+	if got := h.read("secrets.yaml")["xiaomi_fan_token"]; got != sFan || h.engine.st.HeldBack == "" || !slices.Contains(h.staleOnDisk()["secrets.yaml"], "xiaomi_fan_token") {
+		t.Fatalf("not rolled back with the mark: %v, held %q, mark %v", got, h.engine.st.HeldBack, h.staleOnDisk())
+	}
+
+	h.ha.reset()
+	st := h.sync()
+	calls := h.ha.callList()
+	if strings.Count(calls, "restart_core") != 1 || !strings.Contains(calls, "notify "+notifyRestart) || !slices.Contains(st.RestartPending, "xiaomi_miio") || len(h.staleOnDisk()) != 0 {
+		t.Fatalf("pending %v, mark %v, calls:\n%s", st.RestartPending, h.staleOnDisk(), calls)
+	}
+	h.ha.reset()
+	h.sync()
+	if strings.Contains(h.ha.callList(), "restart_core") {
+		t.Fatalf("restarted again:\n%s", h.ha.callList())
+	}
+	h.assertNoLeak()
+}
+
+// A state.json written by 0.1.17 has no core_stale: it loads with the mark
+// unset, a change waiting with Core seen down is finished as before, and a
+// hold for Core from then restarts nothing by itself.
+func TestStateFrom0117LoadsWithoutTheMark(t *testing.T) {
+	value := "SENTINEL-notify-0117"
+	sentinels = append(sentinels, value)
+	h := newHarness(t, nil)
+	h.sync()
+	h.waitSeenDown(2, value)
+	raw := readOr(h.engine.cfg.StatePath)
+	if strings.Contains(raw, "core_stale") || !strings.Contains(raw, `"core_seen_down": true`) {
+		t.Fatalf("state.json is not shaped like 0.1.17's:\n%s", raw)
+	}
+	e2, err := New(h.engine.cfg, h.connect, h.ha, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e2.st.CoreStale != nil || e2.st.Pending == nil || !e2.st.Pending.CoreSeenDown {
+		t.Fatalf("mark %v, pending %+v", e2.st.CoreStale, e2.st.Pending)
+	}
+	h.engine = e2
+	h.ha.checkErr = nil
+	h.ha.reset()
+	h.sync()
+	if got := h.read("secrets.yaml")["notify_key"]; got != value || h.engine.st.Pending != nil || strings.Count(h.ha.callList(), "restart_core") != 1 {
+		t.Fatalf("not applied as before: %v, pending %+v, calls:\n%s", got, h.engine.st.Pending, h.ha.callList())
+	}
+
+	old := `{"version": 1, "keys": {}, "managed": {}, "held_back": "secrets.yaml:notify_key:0123", "held_back_reason": "Home Assistant did not answer the configuration check for 10 minutes", "held_for_core": true}`
+	if err := os.WriteFile(h.engine.cfg.StatePath, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e3, err := New(h.engine.cfg, h.connect, h.ha, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e3.st.CoreStale != nil || !e3.st.HeldForCore {
+		t.Fatalf("mark %v, held for Core %v", e3.st.CoreStale, e3.st.HeldForCore)
+	}
+	h.engine = e3
+	h.ha.reset()
+	h.sync()
+	if strings.Contains(h.ha.callList(), "restart_core") || strings.Contains(readOr(h.engine.cfg.StatePath), "core_stale") {
+		t.Fatalf("a 0.1.17 hold set the mark:\n%s", h.ha.callList())
+	}
+	h.assertNoLeak()
+}
+
+// syncNow presses Sync now and waits until it has lifted the hold.
+func (h *harness) syncNow() {
+	h.t.Helper()
+	h.engine.SyncNow()
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		h.engine.runMu.Lock()
+		lifted := h.engine.st.HeldBack == ""
+		h.engine.runMu.Unlock()
+		if lifted {
+			return
+		}
+		if time.Now().After(deadline) {
+			h.t.Fatal("Sync now did not lift the hold")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// holdFor0117 leaves notify_key's change held for Core the way 0.1.17 saved
+// it: it waited past coreDownTimeout with Core down, and state.json has no
+// core_stale. The engine starts again on that file.
+func (h *harness) holdFor0117(value string) {
+	h.t.Helper()
+	h.ha.checkErr = errors.New("check_config returned HTTP 502")
+	h.connect.set("i5", "homeassistant notify", 2, map[string]string{"notify_key": value})
+	h.sync()
+	h.engine.st.Pending.WaitingSince = time.Now().Add(-coreDownTimeout - time.Minute)
+	h.ha.up = false
+	h.sync()
+	st, err := state.Load(h.engine.cfg.StatePath)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if !st.HeldForCore || st.Pending != nil {
+		h.t.Fatalf("not held for Core: %v, pending %+v", st.HeldForCore, st.Pending)
+	}
+	st.CoreStale = nil
+	if err := st.Save(h.engine.cfg.StatePath); err != nil {
+		h.t.Fatal(err)
+	}
+	e2, err := New(h.engine.cfg, h.connect, h.ha, nil)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.engine = e2
+}
+
+// Sync now on a hold for Core that 0.1.17 saved (no core_stale): the next
+// change is marked as 0.1.17 marked it, whether it is the held change or a
+// newer one, so a rejection restarts Core onto the restored files, once.
+func TestSyncNowOnA0117HoldForCoreKeepsTheMark(t *testing.T) {
+	for _, newer := range []bool{false, true} {
+		t.Run(fmt.Sprint("newer=", newer), func(t *testing.T) {
+			held := fmt.Sprint("SENTINEL-notify-0117-held-", newer)
+			later := fmt.Sprint("SENTINEL-notify-0117-newer-", newer)
+			sentinels = append(sentinels, held, later)
+			h := newHarness(t, nil)
+			h.sync()
+			h.holdFor0117(held)
+			if newer {
+				h.connect.set("i5", "homeassistant notify", 3, map[string]string{"notify_key": later})
+			}
+			h.ha.checkErr, h.ha.checkOK = nil, false
+			h.syncNow()
+			h.ha.reset()
+			h.sync()
+			calls := h.ha.callList()
+			if got := h.read("secrets.yaml")["notify_key"]; got != sNotif || strings.Count(calls, "restart_core") != 1 || !strings.Contains(calls, "wait_healthy") {
+				t.Fatalf("not restarted once onto the restored files: %v, calls:\n%s", got, calls)
+			}
+			h.ha.reset()
+			h.sync()
+			if strings.Contains(h.ha.callList(), "restart_core") || len(h.staleOnDisk()) != 0 {
+				t.Fatalf("acted twice, mark %v:\n%s", h.staleOnDisk(), h.ha.callList())
+			}
+			h.assertNoLeak()
+		})
+	}
+}
+
+// A change that waited for a Core seen down and is then rejected: fail2
+// restarts Core onto the restored files (notify: asks for that restart),
+// which settles the mark the rollback set. The next cycle does nothing more.
+func TestCoreDownRejectedChangeActsOnce(t *testing.T) {
+	for _, mode := range []string{"auto", "notify"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newHarness(t, func(o *options.Options) { o.CoreRestart = mode })
+			h.sync()
+			value := "SENTINEL-notify-rejected-" + mode
+			sentinels = append(sentinels, value)
+			h.waitSeenDown(2, value)
+			h.ha.checkErr, h.ha.checkOK = nil, false
+			h.ha.reset()
+			st := h.sync()
+			calls := h.ha.callList()
+			if got := h.read("secrets.yaml")["notify_key"]; got != sNotif || h.engine.st.HeldBack == "" {
+				t.Fatalf("not rolled back and held: %v, held %q", got, h.engine.st.HeldBack)
+			}
+			if mode == "auto" && strings.Count(calls, "restart_core") != 1 {
+				t.Fatalf("want one restart onto the restored files:\n%s", calls)
+			}
+			if mode == "notify" && (strings.Contains(calls, "restart_core") || !slices.Contains(st.RestartPending, "notify")) {
+				t.Fatalf("no restart asked for: pending %v, calls:\n%s", st.RestartPending, calls)
+			}
+			if len(h.staleOnDisk()) != 0 {
+				t.Fatalf("mark kept after it was acted on: %v", h.staleOnDisk())
+			}
+
+			h.ha.reset()
+			h.sync()
+			if calls := h.ha.callList(); strings.Contains(calls, "restart_core") || strings.Contains(calls, "notify "+notifyRestart) || len(h.staleOnDisk()) != 0 {
+				t.Fatalf("acted twice, mark %v:\n%s", h.staleOnDisk(), calls)
+			}
+			h.assertNoLeak()
+		})
+	}
+}
+
+// A restart that does not happen after Core was seen down, refused for the
+// restart onto the restored files of a rejected change, or for the second
+// restart after Core did not come back on the new values: the notification
+// says it failed, and the next cycle does not act on the mark again.
+func TestFailedRestartAfterCoreSeenDownActsOnce(t *testing.T) {
+	refused := &ha.StatusError{Path: "/core/api/services/homeassistant/restart", Code: 500}
+	for _, tc := range []struct {
+		name    string
+		prepare func(h *harness)
+	}{
+		{"rejected-change", func(h *harness) {
+			h.ha.checkOK = false
+			h.ha.restartErr = refused
+		}},
+		{"second-restart", func(h *harness) {
+			h.ha.healthyBack = false
+			h.ha.onWaitHealthy = func() {
+				h.ha.mu.Lock()
+				h.ha.restartErr = refused
+				h.ha.mu.Unlock()
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			h.sync()
+			value := "SENTINEL-notify-restart-failed-" + tc.name
+			sentinels = append(sentinels, value)
+			h.waitSeenDown(2, value)
+			h.ha.checkErr = nil
+			tc.prepare(h)
+			h.ha.reset()
+			h.sync()
+			calls := h.ha.callList()
+			if got := h.read("secrets.yaml")["notify_key"]; got != sNotif || h.engine.st.HeldBack == "" || !strings.Contains(calls, "notify "+notifyError) {
+				t.Fatalf("not rolled back and told: %v, held %q, calls:\n%s", got, h.engine.st.HeldBack, calls)
+			}
+			if len(h.staleOnDisk()) != 0 {
+				t.Fatalf("mark kept after the failed restart: %v", h.staleOnDisk())
+			}
+
+			h.ha.mu.Lock()
+			h.ha.restartErr, h.ha.onWaitHealthy, h.ha.healthyBack = nil, nil, true
+			h.ha.mu.Unlock()
+			h.ha.reset()
+			h.sync()
+			if calls := h.ha.callList(); strings.Contains(calls, "restart_core") || strings.Contains(calls, "notify "+notifyRestart) {
+				t.Fatalf("acted twice:\n%s", calls)
+			}
+			h.assertNoLeak()
+		})
+	}
+}
+
+// partlySuperseded leaves a change that moved notify_key and
+// xiaomi_fan_token waiting for a Core seen down, then a newer value puts
+// notify_key back and moves xiaomi_fan_token again: the newer change
+// reaches xiaomi_miio and template but not notify, so the mark stays next
+// to it.
+func (h *harness) partlySuperseded(a, fanA, fanB string) {
+	h.t.Helper()
+	h.ha.checkErr = errors.New("check_config did not answer")
+	h.ha.up = false
+	h.connect.set("i5", "homeassistant notify", 2, map[string]string{"notify_key": a})
+	h.connect.set("i1", "homeassistant fan", 2, map[string]string{"xiaomi_fan_token": fanA})
+	h.sync()
+	if p := h.engine.st.Pending; p == nil || !p.CoreSeenDown {
+		h.t.Fatalf("change not waiting with Core seen down: %+v", p)
+	}
+	h.connect.set("i5", "homeassistant notify", 3, map[string]string{"notify_key": sNotif})
+	h.connect.set("i1", "homeassistant fan", 3, map[string]string{"xiaomi_fan_token": fanB})
+	h.sync()
+	if p := h.engine.st.Pending; p == nil || !p.CoreSeenDown || !slices.Contains(h.staleOnDisk()["secrets.yaml"], "notify_key") {
+		h.t.Fatalf("pending %+v, mark %v", p, h.staleOnDisk())
+	}
+}
+
+// A newer change that reaches only part of what a change replaced while
+// Core was seen down, and restarts Core itself: that restart loads every
+// file as it is, so it settles the mark, and Core is not restarted again.
+func TestCoreDownPartlySupersededChangeRestartsCoreOnce(t *testing.T) {
+	a, fanA, fanB := "SENTINEL-notify-ps-a", "SENTINEL-fan-ps-a", "SENTINEL-fan-ps-b"
+	sentinels = append(sentinels, a, fanA, fanB)
+	h := newHarness(t, nil)
+	h.sync()
+	h.partlySuperseded(a, fanA, fanB)
+
+	h.ha.checkErr = nil
+	h.ha.reset()
+	h.sync()
+	if got := h.read("secrets.yaml")["xiaomi_fan_token"]; got != fanB || h.engine.st.Pending != nil || strings.Count(h.ha.callList(), "restart_core") != 1 || len(h.staleOnDisk()) != 0 {
+		t.Fatalf("xiaomi_fan_token %v, pending %+v, mark %v, calls:\n%s", got, h.engine.st.Pending, h.staleOnDisk(), h.ha.callList())
+	}
+	h.ha.reset()
+	h.sync()
+	if strings.Contains(h.ha.callList(), "restart_core") {
+		t.Fatalf("restarted again:\n%s", h.ha.callList())
+	}
+	h.assertNoLeak()
+}
+
+// The same with core_restart notify: the newer change asks for a restart for
+// xiaomi_miio, and that one request also covers notify, which may still use
+// the replaced notify_key. A restart from Home Assistant's UI clears it, and
+// nothing is asked again.
+func TestCoreDownPartlySupersededChangeAsksForOneRestart(t *testing.T) {
+	a, fanA, fanB := "SENTINEL-notify-pn-a", "SENTINEL-fan-pn-a", "SENTINEL-fan-pn-b"
+	sentinels = append(sentinels, a, fanA, fanB)
+	h := newHarness(t, func(o *options.Options) { o.CoreRestart = "notify" })
+	h.sync()
+	h.partlySuperseded(a, fanA, fanB)
+
+	// Core answers; it started while it was down, so the pushed sensor is
+	// gone, and that start may have read the replaced notify_key.
+	h.ha.checkErr, h.ha.coreRestarted = nil, true
+	h.ha.reset()
+	st := h.sync()
+	calls := h.ha.callList()
+	if strings.Count(calls, "notify "+notifyRestart) != 1 || strings.Contains(calls, "restart_core") {
+		t.Fatalf("want one restart notice:\n%s", calls)
+	}
+	if !slices.Contains(st.RestartPending, "notify") || !slices.Contains(st.RestartPending, "xiaomi_miio") || len(h.staleOnDisk()) != 0 {
+		t.Fatalf("restart pending %v, mark %v", st.RestartPending, h.staleOnDisk())
+	}
+
+	// The sensor is back; the next cycle asks nothing more.
+	h.ha.coreRestarted = false
+	h.ha.reset()
+	st = h.sync()
+	if strings.Contains(h.ha.callList(), "notify "+notifyRestart) || len(st.RestartPending) == 0 {
+		t.Fatalf("restart pending %v, calls:\n%s", st.RestartPending, h.ha.callList())
+	}
+
+	// The owner restarts Home Assistant from its UI.
+	h.ha.coreRestarted = true
+	h.ha.reset()
+	st = h.sync()
+	if strings.Contains(h.ha.callList(), "notify "+notifyRestart) || len(st.RestartPending) != 0 {
+		t.Fatalf("asked again after the restart: pending %v, calls:\n%s", st.RestartPending, h.ha.callList())
+	}
+	h.assertNoLeak()
+}
+
+// With core_restart notify, a change that takes the mark over and asks for a
+// restart itself: a newer value that replaces all of a change waiting for a
+// Core seen down, or a change held for Core written again once Core answers.
+// Core started while it was down, before this change was written, so the
+// sensor it lost then is not the restart asked for: the request stays until
+// Home Assistant restarts after it.
+func TestTakenOverMarkKeepsTheRestartRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// prepare leaves b written or held, with the mark taken over or
+		// still in CoreStale, while Core does not answer.
+		prepare func(h *harness, a, b string)
+	}{
+		{"superseded", func(h *harness, a, b string) {
+			h.waitSeenDown(2, a)
+			h.connect.set("i5", "homeassistant notify", 3, map[string]string{"notify_key": b})
+			h.sync()
+		}},
+		{"hold-lifted", func(h *harness, _, b string) {
+			h.ha.checkErr = errors.New("check_config returned HTTP 502")
+			h.connect.set("i5", "homeassistant notify", 2, map[string]string{"notify_key": b})
+			h.sync()
+			h.engine.st.Pending.WaitingSince = time.Now().Add(-coreDownTimeout - time.Minute)
+			h.ha.up = false
+			h.sync()
+			if !h.engine.st.HeldForCore || len(h.staleOnDisk()) == 0 {
+				h.t.Fatalf("not held for Core with the mark: held %v, mark %v", h.engine.st.HeldForCore, h.staleOnDisk())
+			}
+			h.ha.up = false // still down when it is retried
+			h.sync()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := "SENTINEL-notify-to-a-"+tc.name, "SENTINEL-notify-to-b-"+tc.name
+			sentinels = append(sentinels, a, b)
+			h := newHarness(t, func(o *options.Options) { o.CoreRestart = "notify" })
+			h.sync()
+			// Core goes down: it takes no pushed state until it answers.
+			h.ha.stateErr = errors.New("connection refused")
+			tc.prepare(h, a, b)
+			if tc.name == "superseded" {
+				if p := h.engine.st.Pending; h.read("secrets.yaml")["notify_key"] != b || p == nil || !p.CoreSeenDown || len(h.staleOnDisk()) != 0 {
+					t.Fatalf("pending %+v, mark %v", p, h.staleOnDisk())
+				}
+			}
+
+			// Core answers; it started while it was down, so the pushed
+			// sensor is gone.
+			h.ha.checkErr, h.ha.stateErr, h.ha.coreRestarted = nil, nil, true
+			h.ha.reset()
+			st := h.sync()
+			calls := h.ha.callList()
+			if h.read("secrets.yaml")["notify_key"] != b || h.engine.st.Pending != nil || len(h.staleOnDisk()) != 0 {
+				t.Fatalf("not applied: pending %+v, mark %v", h.engine.st.Pending, h.staleOnDisk())
+			}
+			if strings.Count(calls, "notify "+notifyRestart) != 1 || strings.Contains(calls, "dismiss "+notifyRestart) || strings.Contains(calls, "restart_core") || !slices.Contains(st.RestartPending, "notify") {
+				t.Fatalf("restart pending %v, calls:\n%s", st.RestartPending, calls)
+			}
+
+			// The sensor is back; the request stays and is not asked again.
+			h.ha.coreRestarted = false
+			h.ha.reset()
+			st = h.sync()
+			if calls := h.ha.callList(); strings.Contains(calls, notifyRestart) || !slices.Contains(st.RestartPending, "notify") {
+				t.Fatalf("restart pending %v, calls:\n%s", st.RestartPending, calls)
+			}
+
+			// The owner restarts Home Assistant from its UI.
+			h.ha.coreRestarted = true
+			h.ha.reset()
+			st = h.sync()
+			if calls := h.ha.callList(); strings.Contains(calls, "notify "+notifyRestart) || !strings.Contains(calls, "dismiss "+notifyRestart) || len(st.RestartPending) != 0 {
+				t.Fatalf("restart pending %v, calls:\n%s", st.RestartPending, calls)
+			}
+			h.assertNoLeak()
+		})
+	}
+}
+
+// The save that moves the mark to a newer change fails: the mark stays in
+// memory as it is on disk, and the next cycle's change still carries it.
+func TestCoreDownMarkSurvivesAFailedSave(t *testing.T) {
+	value, newer := "SENTINEL-notify-save-held", "SENTINEL-notify-save-newer"
+	sentinels = append(sentinels, value, newer)
+	h := newHarness(t, nil)
+	h.sync()
+	h.ha.checkErr = errors.New("check_config returned HTTP 502")
+	h.connect.set("i5", "homeassistant notify", 2, map[string]string{"notify_key": value})
+	h.sync()
+	h.engine.st.Pending.WaitingSince = time.Now().Add(-coreDownTimeout - time.Minute)
+	h.ha.up = false
+	h.sync()
+	if !h.engine.st.HeldForCore || len(h.staleOnDisk()) == 0 {
+		t.Fatalf("not held for Core with the mark: held %v, mark %v", h.engine.st.HeldForCore, h.staleOnDisk())
+	}
+
+	h.connect.set("i5", "homeassistant notify", 3, map[string]string{"notify_key": newer})
+	statePath := h.engine.cfg.StatePath
+	h.engine.cfg.StatePath = filepath.Join(h.data, "gone", "state.json")
+	h.sync()
+	h.engine.cfg.StatePath = statePath
+	if got := h.read("secrets.yaml")["notify_key"]; got != sNotif || h.engine.st.Pending != nil {
+		t.Fatalf("written without its state saved: %v, pending %+v", got, h.engine.st.Pending)
+	}
+	if !slices.Contains(h.engine.st.CoreStale["secrets.yaml"], "notify_key") || !slices.Contains(h.staleOnDisk()["secrets.yaml"], "notify_key") {
+		t.Fatalf("mark lost: memory %v, disk %v", h.engine.st.CoreStale, h.staleOnDisk())
+	}
+
+	h.sync()
+	if p := h.engine.st.Pending; h.read("secrets.yaml")["notify_key"] != newer || p == nil || !p.CoreSeenDown || len(h.staleOnDisk()) != 0 {
+		t.Fatalf("retry without the mark: pending %+v, mark %v", p, h.staleOnDisk())
+	}
+	h.ha.checkErr, h.ha.checkOK = nil, false
+	h.ha.reset()
+	h.sync()
+	if got := h.read("secrets.yaml")["notify_key"]; got != sNotif || strings.Count(h.ha.callList(), "restart_core") != 1 {
+		t.Fatalf("not restarted once onto the restored files: %v, calls:\n%s", got, h.ha.callList())
+	}
+	h.assertNoLeak()
+}
+
+// A mark whose keys no integration's YAML uses any more is dropped without
+// a restart or a notice.
+func TestCoreDownMarkWithNoIntegrationLeftIsDropped(t *testing.T) {
+	value := "SENTINEL-notify-unused"
+	sentinels = append(sentinels, value)
+	h := newHarness(t, nil)
+	h.sync()
+	h.waitSeenDown(2, value)
+	h.connect.set("i5", "homeassistant notify", 3, map[string]string{"notify_key": sNotif})
+	h.sync()
+	if h.engine.st.Pending != nil || !slices.Contains(h.staleOnDisk()["secrets.yaml"], "notify_key") {
+		t.Fatalf("pending %+v, mark %v", h.engine.st.Pending, h.staleOnDisk())
+	}
+
+	write(t, h.root, "configuration.yaml", "xiaomi_miio:\n  token: !secret xiaomi_fan_token\ntemplate: !include templates.yaml\n")
+	h.ha.reset()
+	h.sync()
+	if calls := h.ha.callList(); strings.Contains(calls, "restart_core") || strings.Contains(calls, "notify "+notifyRestart) || len(h.staleOnDisk()) != 0 {
+		t.Fatalf("mark %v, calls:\n%s", h.staleOnDisk(), calls)
+	}
+	h.assertNoLeak()
 }
 
 func TestNotifyModeAndDryRun(t *testing.T) {

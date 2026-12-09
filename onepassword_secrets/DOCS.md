@@ -144,6 +144,16 @@ Home Assistant does not answer for 10 minutes, the change may be what stops
 it, so the previous files are restored and the change is tried again once
 Home Assistant answers.
 
+If Home Assistant was seen down during that wait, it may have started with
+values that are no longer in the files: a newer value replaced them (even one
+that puts the old value back), or a rollback took them out. The add-on keeps
+that in its state, so a restart of the add-on does not lose it. When the
+next change reloads or restarts everything that uses those keys, that change
+takes care of it. Otherwise Home Assistant is restarted once it answers again,
+so it loads the files as they are (with `notify`, a restart is asked for; when
+the next change asks for a restart itself, that one request covers both, and
+only a restart after that change clears it).
+
 ## Moving an existing secrets.yaml to 1Password
 
 1. Turn on **Dry run** and start the add-on.

@@ -41,6 +41,26 @@ func TestStateRoundTrip(t *testing.T) {
 	}
 }
 
+func TestCoreStale(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "state.json")
+	s := New()
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(p); strings.Contains(string(data), "core_stale") {
+		t.Fatalf("an empty mark is written: %s", data)
+	}
+	s.AddCoreStale(map[string][]string{"secrets.yaml": {"b", "a"}, "empty.yaml": nil})
+	s.AddCoreStale(map[string][]string{"secrets.yaml": {"c", "a"}})
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(p)
+	if err != nil || strings.Join(got.CoreStale["secrets.yaml"], ",") != "a,b,c" || len(got.CoreStale) != 1 {
+		t.Fatalf("mark = %v, %v", got.CoreStale, err)
+	}
+}
+
 func TestLoadOrCreateKey(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "fingerprint.key")
 	k1, err := LoadOrCreateKey(p)

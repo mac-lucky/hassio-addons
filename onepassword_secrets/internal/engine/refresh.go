@@ -99,6 +99,38 @@ func (e *Engine) consumersOf(c *cycle, changed map[string][]string) consumers {
 	return out
 }
 
+// coreDomains are the integrations whose YAML uses one of changed's keys,
+// read from the file it changed in, sorted (consumersOf's domains).
+func (e *Engine) coreDomains(changed map[string][]string) []string {
+	targets := e.cfg.Options.SecretsFiles
+	set := map[string]bool{}
+	for _, r := range e.scan.Refs {
+		if r.Domain == "" {
+			continue
+		}
+		if target, ok := refscan.TargetFor(r, targets); ok && slices.Contains(changed[target], r.Key) {
+			set[r.Domain] = true
+		}
+	}
+	return sortedKeys(set)
+}
+
+// refreshCovers reports whether refreshing changed reaches every
+// integration that uses a key in stale: each is reloaded, or Core is
+// restarted (or a restart asked for), by the change's own refresh.
+func (e *Engine) refreshCovers(changed, stale map[string][]string) bool {
+	reached := map[string]bool{}
+	for _, d := range e.coreDomains(changed) {
+		reached[d] = true
+	}
+	for _, d := range e.coreDomains(stale) {
+		if !reached[d] {
+			return false
+		}
+	}
+	return true
+}
+
 // addonForDir maps a top-level config directory to the add-on that reads
 // it: "zigbee2mqtt" -> "45df7312_zigbee2mqtt". Exact slug or "<repo>_dir".
 func (e *Engine) addonForDir(dir string) string {
@@ -160,8 +192,8 @@ func (e *Engine) resumePending(ctx context.Context, c *cycle) error {
 	} else if e.changeSignature(c) != "" {
 		// Newer values came while Core did not answer: put the files back
 		// as they were and let write() apply everything as one change, so
-		// Core starts on the newest values and is refreshed once.
-		e.coreSeenDown = p.CoreSeenDown
+		// Core starts on the newest values and is refreshed once. If Core
+		// was seen down, the rollback keeps that in CoreStale.
 		e.rollback(p.Written, p.Before)
 		c.jobs, c.routed = nil, nil
 		e.plan(c)
@@ -221,10 +253,30 @@ func (e *Engine) refresh(ctx context.Context, c *cycle, p *state.PendingRefresh)
 				}
 				coreRestarted = true
 			} else {
-				e.addPending(restartFor)
-				e.record(state.KindRestart, "Home Assistant needs a restart", "for "+strings.Join(restartFor, ", "), changed)
-				e.notify(ctx, notifyRestart, "1Password Secrets: restart needed",
-					"New secret values are written, but "+strings.Join(restartFor, ", ")+" only reads them at startup. Restart Home Assistant to apply them.")
+				msg := "New secret values are written, but " + strings.Join(restartFor, ", ") + " only reads them at startup."
+				need := restartFor
+				if len(e.st.CoreStale) > 0 {
+					// The restart asked for here also drops values Core may
+					// still use from a change replaced while it was down, so
+					// the mark goes into this request (saved by addPending).
+					var also []string
+					for _, d := range e.coreDomains(e.st.CoreStale) {
+						if _, ok := who.domains[d]; !ok {
+							also = append(also, d)
+						}
+					}
+					if len(also) > 0 {
+						need = dedupe(append(append([]string(nil), restartFor...), also...))
+						msg += " Home Assistant may also have started with secret values that were replaced while it was not answering, so " + strings.Join(also, ", ") + " may still use them."
+					}
+					e.st.CoreStale = nil
+					// The sensor Core lost while it was down must not count as
+					// the restart asked for here (noticeOutsideRestart).
+					e.lastPublished, e.publishedAt = "", time.Time{}
+				}
+				e.addPending(need)
+				e.record(state.KindRestart, "Home Assistant needs a restart", "for "+strings.Join(need, ", "), changed)
+				e.notify(ctx, notifyRestart, "1Password Secrets: restart needed", msg+" Restart Home Assistant to apply them.")
 			}
 		}
 		p.Stage = "addons"
@@ -380,11 +432,13 @@ func (e *Engine) fail2(ctx context.Context, p *state.PendingRefresh, domains []s
 
 // restartOntoRestored restarts Core after a rollback, or with core_restart
 // notify asks for the restart, so it drops the rejected values it may have
-// started with while it did not answer. Returns what it did, for the
-// notification.
+// started with while it did not answer. That also settles CoreStale, which
+// the rollback set. Returns what it did, for the notification.
 func (e *Engine) restartOntoRestored(ctx context.Context, keys, domains []string) string {
 	const may = "Home Assistant may have started with the rejected values while it was not answering"
 	if e.cfg.Options.CoreRestart != "auto" {
+		domains = dedupe(append(append([]string(nil), domains...), e.coreDomains(e.st.CoreStale)...))
+		e.st.CoreStale = nil
 		e.addPending(domains)
 		// The sensor Core lost in that restart must not count as the
 		// restart asked for here (noticeOutsideRestart).
@@ -394,13 +448,104 @@ func (e *Engine) restartOntoRestored(ctx context.Context, keys, domains []string
 	}
 	e.setPhase("Restarting Home Assistant")
 	e.record(state.KindRestart, "Restarting Home Assistant", "to drop the rejected values", keys)
-	if ok, _, why := e.restartAndWait(ctx); !ok {
+	if ok, wentDown, why := e.restartAndWait(ctx); !ok {
+		if !wentDown && ctx.Err() == nil {
+			// Tried once; the notification tells the owner it failed. A
+			// stop of this add-on keeps the mark for the next start.
+			e.clearCoreStale()
+		}
 		e.record(state.KindError, why, "", keys)
 		return may + ", and restarting it failed (" + why + "); check Home Assistant's log."
 	}
 	e.clearPending()
 	e.record(state.KindRefresh, "Home Assistant is back", "", keys)
 	return may + ", so it was restarted with the restored ones."
+}
+
+// settleCoreStale acts on CoreStale when no change will: none is in
+// flight, and this cycle writes none (the files already hold the newest
+// values, or the newest are a change held back for a reason other than
+// Core not answering). Core may still use values the files no longer hold,
+// so once it answers it is restarted once; with core_restart notify, or
+// when that restart does not happen, a restart is asked for instead.
+func (e *Engine) settleCoreStale(ctx context.Context, c *cycle) {
+	if len(e.st.CoreStale) == 0 || e.st.Pending != nil {
+		return
+	}
+	if sig := e.changeSignature(c); sig != "" && (sig != e.st.HeldBack || e.st.HeldForCore) {
+		// write() builds a change that takes the mark over, now or once
+		// Core answers and its hold lifts.
+		return
+	}
+	keys := dedupe(flatten(e.st.CoreStale))
+	domains := e.coreDomains(e.st.CoreStale)
+	if len(domains) == 0 {
+		// No integration's YAML uses those keys any more.
+		e.clearCoreStale()
+		return
+	}
+	if ctx.Err() != nil || !e.ha.Probe(ctx) {
+		return // once Core answers again
+	}
+	if e.cfg.Options.CoreRestart != "auto" {
+		e.st.CoreStale = nil
+		e.askForRestart(ctx, domains, keys, "")
+		return
+	}
+	e.setPhase("Restarting Home Assistant")
+	defer e.setPhase("")
+	e.record(state.KindRestart, "Restarting Home Assistant", "it may still use values replaced while it was not answering", keys)
+	ok, wentDown, why := e.restartAndWait(ctx)
+	switch {
+	case ok:
+		e.clearPending()
+		e.record(state.KindRefresh, "Home Assistant is back", "", keys)
+	case wentDown:
+		// It went down, so it starts on the files as they are now.
+		e.record(state.KindError, why, "", keys)
+	case ctx.Err() != nil:
+		// This add-on is stopping: the mark stays for the next start.
+	default:
+		e.record(state.KindError, why, "", keys)
+		e.st.CoreStale = nil
+		e.askForRestart(ctx, domains, keys, why)
+	}
+}
+
+// askForRestart asks the owner to restart Core, which may still use values
+// replaced while it was not answering: domains go to RestartPending and
+// the restart notification says why.
+func (e *Engine) askForRestart(ctx context.Context, domains, keys []string, failed string) {
+	e.addPending(domains)
+	// The sensor Core lost while it was down must not count as the restart
+	// asked for here (noticeOutsideRestart).
+	e.lastPublished, e.publishedAt = "", time.Time{}
+	e.record(state.KindRestart, "Home Assistant needs a restart", "it may still use values replaced while it was not answering", keys)
+	msg := "Home Assistant may have started with secret values that were replaced while it was not answering, so " + strings.Join(domains, ", ") + " may still use them."
+	if failed != "" {
+		msg += " Restarting it failed (" + failed + ")."
+	}
+	e.notify(ctx, notifyRestart, "1Password Secrets: restart needed", msg+" Restart Home Assistant to load the current values.")
+}
+
+// clearCoreStale drops CoreStale once Core loaded the files as they are, or
+// the mark was acted on.
+func (e *Engine) clearCoreStale() {
+	if len(e.st.CoreStale) == 0 {
+		return
+	}
+	e.st.CoreStale = nil
+	if err := e.st.Save(e.cfg.StatePath); err != nil {
+		e.record(state.KindError, "Saving state failed", err.Error(), nil)
+	}
+}
+
+func flatten(m map[string][]string) []string {
+	var out []string
+	for _, keys := range m {
+		out = append(out, keys...)
+	}
+	return out
 }
 
 // reloadService is the service that makes domain re-read its YAML.
@@ -415,8 +560,10 @@ func reloadService(domain string) string {
 // for it to go down and come back, and on failure restores the previous
 // files. Core that went down is restarted again onto them; Core that never
 // went down still runs on the previous values, so only the domains this
-// change reloaded are reloaded again. A stop of this add-on in the middle
-// leaves the change pending, to be resumed on the next start.
+// change reloaded are reloaded again (unless Core was seen down while the
+// change waited: then CoreStale restarts it once it answers). A stop of
+// this add-on in the middle leaves the change pending, to be resumed on
+// the next start.
 func (e *Engine) guardedRestart(ctx context.Context, p *state.PendingRefresh, reasons, reloaded []string) error {
 	keys := p.Keys()
 	e.setPhase("Restarting Home Assistant")
@@ -437,7 +584,12 @@ func (e *Engine) guardedRestart(ctx context.Context, p *state.PendingRefresh, re
 	switch {
 	case wentDown:
 		e.record(state.KindError, "Rolled back: "+why, "Restarting again with the previous values.", keys)
-		recovered, _, why2 := e.restartAndWait(ctx)
+		recovered, again, why2 := e.restartAndWait(ctx)
+		if !again && ctx.Err() == nil {
+			// Core went down on the new values after any wait: this restart
+			// is what moves it off them, and the notification says it failed.
+			e.clearCoreStale()
+		}
 		msg = "Home Assistant did not come back after a restart with the new secret values (" + why + "), so the previous secrets files were restored and it was restarted again."
 		if !recovered {
 			msg += " That restart failed too (" + why2 + "); check Home Assistant's log."
@@ -454,6 +606,12 @@ func (e *Engine) guardedRestart(ctx context.Context, p *state.PendingRefresh, re
 		if len(failed) > 0 {
 			msg += " Reloading " + strings.Join(failed, ", ") + " failed; restart Home Assistant to load the restored values."
 		}
+	case p.CoreSeenDown:
+		// Core may have started on these or replaced values while it was
+		// not answering: CoreStale, which the rollback set, restarts it
+		// once it answers.
+		e.record(state.KindError, "Rolled back: "+why, "", keys)
+		msg = "Home Assistant did not restart for the new secret values (" + why + "), so the previous secrets files were restored."
 	default:
 		e.record(state.KindError, "Rolled back: "+why, "Home Assistant kept running on the previous values.", keys)
 		msg = "Home Assistant did not restart for the new secret values (" + why + "), so the previous secrets files were restored. It kept running on the previous values."
@@ -467,6 +625,7 @@ func (e *Engine) guardedRestart(ctx context.Context, p *state.PendingRefresh, re
 // answered again, and whether it was seen down at all. A restart Supervisor
 // or Core refused (an HTTP error) is a failure; a dropped connection is
 // not, as long as Core is seen down. A cancelled ctx reports "interrupted".
+// Core seen down starts on the files as they are, which settles CoreStale.
 func (e *Engine) restartAndWait(ctx context.Context) (ok, wentDown bool, why string) {
 	const interrupted = "interrupted"
 	if err := e.ha.RestartCore(ctx); err != nil {
@@ -496,6 +655,7 @@ func (e *Engine) restartAndWait(ctx context.Context) (ok, wentDown bool, why str
 	if !wentDown {
 		return false, false, "Home Assistant did not restart"
 	}
+	e.clearCoreStale()
 	if !e.ha.WaitHealthy(ctx, e.cfg.RestartUpTimeout) {
 		if ctx.Err() != nil {
 			return false, true, interrupted

@@ -157,6 +157,7 @@ func (e *Engine) SyncOnce(ctx context.Context) {
 	if opts.DryRun {
 		e.noteDryRun(c)
 	} else {
+		e.settleCoreStale(ctx, c)
 		writeErr = e.resumePending(ctx, c)
 		if writeErr == nil {
 			writeErr = e.write(ctx, c)
@@ -575,8 +576,12 @@ func (e *Engine) noteDryRun(c *cycle) {
 func (e *Engine) write(ctx context.Context, c *cycle) error {
 	now := e.cfg.Now().UTC()
 	sig := e.changeSignature(c)
-	seenDown := e.coreSeenDown
-	e.coreSeenDown = false
+	// Core may still use values of a change rolled back or replaced after
+	// it was seen down: the change written here carries that, so its
+	// rejection restarts Core onto the restored files.
+	liftedHold := e.coreHoldLifted
+	e.coreHoldLifted = false
+	seenDown := len(e.st.CoreStale) > 0 || liftedHold
 	if sig != "" && sig == e.st.HeldBack {
 		if !e.st.HeldForCore || !e.ha.Probe(ctx) {
 			fix := "Fix the cause and press Sync now, or change the value in 1Password."
@@ -618,10 +623,24 @@ func (e *Engine) write(ctx context.Context, c *cycle) error {
 		pending.Written = append(pending.Written, f)
 	}
 	if len(changed) > 0 {
+		stale := e.st.CoreStale
+		if e.refreshCovers(changed, stale) {
+			// Its refresh reaches every integration that uses a stale key,
+			// so the mark moves to it, in the save that persists it. One it
+			// does not reach keeps the mark, for settleCoreStale.
+			e.st.CoreStale = nil
+		}
 		e.st.Pending = pending
 		if err := e.st.Save(e.cfg.StatePath); err != nil {
-			e.st.Pending = nil
+			e.st.Pending, e.st.CoreStale, e.coreHoldLifted = nil, stale, liftedHold
 			return fmt.Errorf("saving state before the write: %w", err)
+		}
+		if seenDown {
+			// Core may have started on other values before this change was
+			// written: a sensor it lost until now is no sign it loaded this
+			// one, so it must not count as the restart this change asks for
+			// (noticeOutsideRestart). Only a push after the write does.
+			e.lastPublished, e.publishedAt = "", time.Time{}
 		}
 	}
 
@@ -793,7 +812,9 @@ func (e *Engine) changeSignature(c *cycle) string {
 
 // rollback restores the files, and the memory of them, as they were
 // before the write. A copy whose restore failed is kept, so nothing is
-// lost; the failure is recorded.
+// lost; the failure is recorded. When the change dropped was seen with
+// Core down, Core may have started on its values: its keys go to
+// CoreStale in the same save that drops it.
 func (e *Engine) rollback(written []state.PendingFile, before state.Snapshot) {
 	for _, w := range written {
 		abs := filepath.Join(e.cfg.Root, filepath.FromSlash(w.Path))
@@ -819,6 +840,9 @@ func (e *Engine) rollback(written []state.PendingFile, before state.Snapshot) {
 		_ = os.Remove(w.Previous)
 	}
 	e.st.Restore(before)
+	if p := e.st.Pending; p != nil && p.CoreSeenDown {
+		e.st.AddCoreStale(p.Changed)
+	}
 	e.st.Pending = nil
 	if err := e.st.Save(e.cfg.StatePath); err != nil {
 		e.record(state.KindError, "Saving state after a rollback failed", err.Error(), nil)

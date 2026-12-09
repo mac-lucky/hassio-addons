@@ -136,9 +136,11 @@ type Engine struct {
 	lastPublished string
 	publishedAt   time.Time
 	tokenNotified bool
-	// coreSeenDown carries a superseded change's CoreSeenDown, or a Core
-	// hold Sync now cleared, into the change write() builds next.
-	coreSeenDown bool
+	// coreHoldLifted is set when Sync now lifts a hold for Core that has
+	// no CoreStale, as one 0.1.17 saved: Core may have started on the held
+	// values, so the next change write() builds is marked CoreSeenDown, as
+	// 0.1.17 marked it.
+	coreHoldLifted bool
 }
 
 type cachedItem struct {
@@ -217,9 +219,10 @@ func (e *Engine) SyncNow() {
 	go func() {
 		e.runMu.Lock()
 		if e.st.HeldBack != "" {
-			// Held because Core was down: it may have started on these
-			// values, which write() no longer learns from the hold.
-			e.coreSeenDown = e.coreSeenDown || e.st.HeldForCore
+			// A hold for Core keeps its mark: the rollback that made it put
+			// the change's keys in CoreStale. One saved without CoreStale
+			// (0.1.17) marks the next change instead.
+			e.coreHoldLifted = e.coreHoldLifted || (e.st.HeldForCore && len(e.st.CoreStale) == 0)
 			e.st.HeldBack, e.st.HeldBackReason, e.st.HeldForCore = "", "", false
 			if err := e.st.Save(e.cfg.StatePath); err != nil {
 				slog.Warn("saving state failed", "error", err)

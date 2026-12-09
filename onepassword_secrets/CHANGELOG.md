@@ -8,6 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Nothing yet.
 
+## [0.1.18] - 2026-12-09
+
+### Fixed
+
+- Home Assistant no longer keeps running on secret values that were replaced
+  while it was not answering. If Home Assistant was down while a change waited
+  for it, it may have started with that change's values; when a newer value
+  then replaced the change, or the change was rolled back, the add-on lost
+  track of that. It now keeps it in its state (an add-on restart keeps it
+  too) and restarts Home Assistant once it answers, so it loads the values
+  now in the files, unless a newer change already reloads everything that
+  uses those keys. With `core_restart: notify` it asks for that restart
+  instead; if an automatic restart fails, a notification says so.
+- When the newer change asks for a restart itself, one request covers both,
+  and only a restart made after the change clears it.
+
 ## [0.1.17] - 2026-12-05
 
 ### Changed

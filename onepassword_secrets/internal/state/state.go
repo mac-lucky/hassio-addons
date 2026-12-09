@@ -59,6 +59,13 @@ type State struct {
 	// HeldForCore marks a hold made because Core did not answer: it lifts
 	// by itself once Core answers again.
 	HeldForCore bool `json:"held_for_core,omitempty"`
+	// CoreStale is, per config-relative file, the keys of a change that
+	// was rolled back or replaced after Core was seen down while it
+	// waited: Core may have started on those values and still use them,
+	// while the files no longer hold them. Set in the same save that drops
+	// that change. A change written next takes it over; otherwise Core is
+	// restarted (or a restart asked for) once it answers.
+	CoreStale map[string][]string `json:"core_stale,omitempty"`
 }
 
 // PendingRefresh is a change in flight.
@@ -80,8 +87,9 @@ type PendingRefresh struct {
 	// configuration check; zero once it gave a verdict.
 	WaitingSince time.Time `json:"waiting_since,omitzero"`
 	// CoreSeenDown is set once Core's API root did not answer while the
-	// change waited, so Core may have started on these files: a rejected
-	// change then restarts Core onto the restored ones.
+	// change waited, or taken over from State.CoreStale, so Core may have
+	// started on these files or on ones they replaced: a rejected change
+	// then restarts Core onto the restored ones.
 	CoreSeenDown bool `json:"core_seen_down,omitempty"`
 }
 
@@ -106,6 +114,31 @@ type PendingFile struct {
 	Path     string `json:"path"`
 	Previous string `json:"previous,omitempty"`
 	Existed  bool   `json:"existed"`
+}
+
+// AddCoreStale adds changed's keys to CoreStale.
+func (s *State) AddCoreStale(changed map[string][]string) {
+	for file, keys := range changed {
+		if len(keys) == 0 {
+			continue
+		}
+		if s.CoreStale == nil {
+			s.CoreStale = map[string][]string{}
+		}
+		set := map[string]bool{}
+		for _, k := range s.CoreStale[file] {
+			set[k] = true
+		}
+		for _, k := range keys {
+			set[k] = true
+		}
+		list := make([]string, 0, len(set))
+		for k := range set {
+			list = append(list, k)
+		}
+		sort.Strings(list)
+		s.CoreStale[file] = list
+	}
 }
 
 // Snapshot is the part of State a rollback restores.
