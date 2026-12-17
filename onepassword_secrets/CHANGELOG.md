@@ -8,6 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Nothing yet.
 
+## [0.1.19] - 2026-12-17
+
+### Changed
+
+- chore(deps): update dependency go to v1.27.5 (#74)
+
+### Security
+
+- Rebuilt on the base image's current packages, picking up the fixes published
+  after 0.1.18 was built.
+
 ## [0.1.18] - 2026-12-09
 
 ### Fixed
