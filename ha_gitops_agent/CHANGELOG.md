@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Nothing yet.
 
+## [0.9.13] - 2026-12-17
+
+### Changed
+
+- chore(deps): update dependency go to v1.27.5 (#74)
+- test(ha_gitops_agent): wait for the recorded finish before reading the operation
+- chore(deps): update all non-major dependencies (#69)
+
+### Security
+
+- Rebuilt on the base image's current packages, picking up the fixes published
+  after 0.9.12 was built.
+
 ## [0.9.12] - 2026-12-02
 
 ### Changed
