@@ -5,6 +5,18 @@ All notable changes to this add-on will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.13] - 2026-12-23
+
+### Added
+
+- With `redact_provider_formats` on, Redis passwords are masked in `AUTH`
+  command lines, client argument arrays, protocol dumps and `redis-cli -a` or
+  `--pass` calls.
+
+### Changed
+
+- Vector updated to 0.63.0.
+
 ## [1.11.12] - 2026-12-16
 
 Rebuild only, no functional change.
