@@ -5,6 +5,16 @@ All notable changes to this add-on will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.15] - 2026-12-28
+
+### Changed
+
+- Vector updated to 0.64.0.
+- With `redact_provider_formats` on, more credential formats are masked: 451
+  rules, up from 406.
+  `cloudflare-api-key` now shows up as `cloudflare-api-key.1` in the masked
+  text, and `bittrex-secret-key` as `bittrex-access-key`.
+
 ## [1.11.14] - 2026-12-23
 
 ### Fixed
